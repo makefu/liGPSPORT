@@ -144,9 +144,10 @@ Python `framing.crc8` function matches byte for byte.
 Logical messages longer than the BLE MTU are split into MTU-sized
 chunks at the GATT layer. The receiver concatenates chunks until it
 has `expected_total_size(header)` bytes in hand, then validates
-`header_crc` (and `payload_crc` for `TYPE_PB` frames). Chunks are
-only ever concatenated with chunks from the same TX characteristic
-(§1). The library's `ligpsport.reassembly.FrameReassembler`
+`header_crc` (and `payload_crc` for `TYPE_PB` frames). In every capture
+examined so far, chunks are concatenated only with chunks from the same
+TX characteristic (§1) — the library relies on that and keeps one buffer
+per channel. The library's `ligpsport.reassembly.FrameReassembler`
 implements this, separately for each channel, and is type-aware
 (`TYPE_CONFIRM` / `TYPE_REQUEST` always equal `HEADER_SIZE`; only
 `TYPE_PB` reads bytes 7-8 as a size field).

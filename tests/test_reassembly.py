@@ -11,17 +11,25 @@ Strava rejected it as corrupt.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import pathlib
 from collections.abc import Callable
 
 import pytest
+from conftest import split_frames
 
 from ligpsport import file_transfer, framing
 from ligpsport.ble import BleakTransport
 from ligpsport.bluez import BluezTransport
 from ligpsport.client import IgpsportClient
-from ligpsport.reassembly import FrameReassembler
-from ligpsport.simulator import SimulatedActivityFile, Simulator, SimulatorState
+from ligpsport.reassembly import TX_UUIDS, FrameReassembler
+from ligpsport.simulator import (
+    SimulatedActivityFile,
+    Simulator,
+    SimulatorState,
+    build_activity_stream,
+)
 from ligpsport.transport import (
     Channel,
     LoopbackTransport,
@@ -45,31 +53,36 @@ _FIT_BYTES = (pathlib.Path(__file__).parent / "fixtures" / "activity_bsc200.fit"
 _FIT_TIMESTAMP = 1147795610
 
 
-def _split(data: bytes, chunk: int) -> list[bytes]:
-    return [data[i : i + chunk] for i in range(0, len(data), chunk)]
+def _frame(payload: bytes) -> bytes:
+    return framing.build_frame(framing.Frame(service=10, operation=2, payload=payload))
 
 
-def _download_stream(content: bytes) -> bytes:
-    """Build the transmit-complete stream for *content*, as the BSC200 sends it."""
-    from ligpsport.proto import file_download_pb2
+def _drain(transport: BleakTransport | BluezTransport) -> list[bytes]:
+    """Pop every frame the transport has already reassembled."""
+    out: list[bytes] = []
+    while True:
+        try:
+            out.append(transport._inbox.get_nowait())
+        except asyncio.QueueEmpty:
+            return out
 
-    pb = file_download_pb2.file_download()
-    pb.file_size = len(content)
-    pb_bytes = pb.SerializeToString()
-    head = bytearray(b"\xff" * framing.HEADER_SIZE)
-    head[framing.HDR_TYPE] = framing.TYPE_PB
-    head[framing.HDR_SERVICE] = 6  # CYCLING_DATA
-    head[framing.HDR_FILE_TAG] = framing.FILE_TAG_TRANSMIT_COMPLETE
-    head[framing.HDR_OPERATION] = 4  # FILE_SEND
-    head[framing.HDR_HEADER_CRC] = framing.crc8(bytes(head[: framing.HDR_HEADER_CRC]))
-    return bytes(head) + len(pb_bytes).to_bytes(4, "big") + pb_bytes + content
+
+def test_agps_capture_and_download_stream_parse_as_frames() -> None:
+    """The vectors below are real wire data, so the framing layer accepts them."""
+    assert framing.parse_frame(_AGPS_REQUEST).type == framing.TYPE_REQUEST
+    stream = build_activity_stream(_FIT_BYTES)
+    frame = framing.parse_frame(stream)
+    assert frame.file_tag == framing.FILE_TAG_TRANSMIT_COMPLETE
+    assert _FIT_BYTES in frame.payload
 
 
 def test_interleaved_frame_on_other_channel_stays_out_of_download() -> None:
-    stream = _download_stream(_FIT_BYTES)
+    stream = build_activity_stream(_FIT_BYTES)
+    chunks = split_frames(stream, _NOTIFY_SIZE)
+    assert len(chunks) > _INJECT_AFTER_CHUNK, "injection must land mid-stream"
     reassembler = FrameReassembler()
     out: list[bytes] = []
-    for i, chunk in enumerate(_split(stream, _NOTIFY_SIZE)):
+    for i, chunk in enumerate(chunks):
         out += reassembler.feed("third", chunk)
         if i == _INJECT_AFTER_CHUNK:
             out += reassembler.feed("control", _AGPS_REQUEST)
@@ -77,26 +90,100 @@ def test_interleaved_frame_on_other_channel_stays_out_of_download() -> None:
 
 
 def test_channels_reassemble_independently() -> None:
-    a = framing.build_frame(framing.Frame(service=10, operation=2, payload=b"a" * 300))
-    b = framing.build_frame(framing.Frame(service=17, operation=2, payload=b"b" * 300))
+    a = _frame(b"a" * 300)
+    b = _frame(b"b" * 300)
     reassembler = FrameReassembler()
     out: list[bytes] = []
-    for chunk_a, chunk_b in zip(_split(a, 100), _split(b, 100), strict=True):
+    for chunk_a, chunk_b in zip(split_frames(a, 100), split_frames(b, 100), strict=True):
         out += reassembler.feed("data", chunk_a)
         out += reassembler.feed("fourth", chunk_b)
     assert sorted(out) == sorted([a, b])
 
 
 def test_malformed_header_only_drops_its_own_channel() -> None:
-    stream = _download_stream(b"\x01" * 1000)
+    stream = build_activity_stream(b"\x01" * 1000)
+    good = _frame(b"recovered")
     reassembler = FrameReassembler()
-    chunks = _split(stream, _NOTIFY_SIZE)
+    chunks = split_frames(stream, _NOTIFY_SIZE)
     assert reassembler.feed("third", chunks[0]) == []
+    # Unknown type byte at offset 0 → the control buffer must be dropped,
+    # not merged into the in-flight third-channel download.
     assert reassembler.feed("control", b"\x7f" * framing.HEADER_SIZE) == []
     out: list[bytes] = []
     for chunk in chunks[1:]:
         out += reassembler.feed("third", chunk)
     assert out == [stream]
+    # The dropped channel is usable again: the junk is gone, not queued
+    # in front of the next frame.
+    assert reassembler.feed("control", good) == [good]
+
+
+def test_reset_clears_stranded_bytes() -> None:
+    """Reconnecting must not carry a half-frame into the next session."""
+    reassembler = FrameReassembler()
+    good = _frame(b"after reconnect")
+    assert reassembler.feed("third", good[: len(good) // 2]) == []
+    reassembler.reset()
+    assert reassembler.feed("third", good) == [good]
+
+
+def test_bleak_binds_each_notify_callback_to_its_channel() -> None:
+    """Guards the closure in ``_notify_callback``.
+
+    Every channel is handed exactly half of its own frame, then the
+    matching halves arrive. With per-channel buffers only the complete
+    frames are emitted; if the callback fed a fixed channel, the heads
+    would concatenate and the first emitted frame would be garbage.
+    """
+    transport = BleakTransport(address="00:11:22:33:44:55")
+    channels = list(TX_UUIDS)
+    frames = [_frame(bytes([i]) * 200) for i in range(len(channels))]
+    callbacks = [transport._notify_callback(channel) for channel in channels]
+    halves = [split_frames(wire, len(wire) // 2) for wire in frames]
+    assert all(len(parts) == 2 for parts in halves)
+    for i, callback in enumerate(callbacks):
+        callback(None, bytearray(halves[i][0]))
+    for i, callback in enumerate(callbacks):
+        callback(None, bytearray(halves[i][1]))
+    assert _drain(transport) == frames
+
+
+async def test_bluez_readers_keep_channels_apart() -> None:
+    """Guards the ``channel`` binding in ``_register_reader``.
+
+    Real FDs on the event loop, so a late-bound or hard-coded channel
+    would land the halves in the wrong buffer.
+    """
+    transport = BluezTransport(address="00:11:22:33:44:55")
+    channels = list(TX_UUIDS)
+    frames = [_frame(bytes([i]) * 200) for i in range(len(channels))]
+    loop = asyncio.get_running_loop()
+    pipes = [os.pipe() for _ in channels]
+    for (read_fd, _write_fd), channel in zip(pipes, channels, strict=True):
+        transport._register_reader(read_fd, channel)
+    try:
+        halves = [split_frames(wire, len(wire) // 2) for wire in frames]
+
+        async def _await_frames(count: int) -> None:
+            for _ in range(400):
+                if transport._inbox.qsize() >= count:
+                    return
+                await asyncio.sleep(0.005)
+            pytest.fail(f"only {transport._inbox.qsize()} of {count} frames reassembled")
+
+        for (_, write_fd), parts in zip(pipes, halves, strict=True):
+            os.write(write_fd, parts[0])
+        for (_, write_fd), parts in zip(pipes, halves, strict=True):
+            os.write(write_fd, parts[1])
+        await _await_frames(len(frames))
+        assert sorted(_drain(transport)) == sorted(frames)
+    finally:
+        for read_fd, write_fd in pipes:
+            loop.remove_reader(read_fd)
+            with contextlib.suppress(OSError):
+                os.close(read_fd)
+            with contextlib.suppress(OSError):
+                os.close(write_fd)
 
 
 Feed = Callable[[Channel, bytes], None]
@@ -138,7 +225,7 @@ class _NotifyBridge(Transport):
         try:
             while True:
                 channel, wire = await self._link.receive_with_channel()
-                for i, chunk in enumerate(_split(wire, _NOTIFY_SIZE)):
+                for i, chunk in enumerate(split_frames(wire, _NOTIFY_SIZE)):
                     self._feed(channel, chunk)
                     if channel == "third" and i == _INJECT_AFTER_CHUNK:
                         self._feed("control", _AGPS_REQUEST)
@@ -153,9 +240,11 @@ class _NotifyBridge(Transport):
         return await self._ble.receive()
 
     async def close(self) -> None:
+        await self._link.close()
         if self._pump is not None:
             self._pump.cancel()
-        await self._link.close()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._pump
         await self._ble.close()
 
 

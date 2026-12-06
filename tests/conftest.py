@@ -1,10 +1,14 @@
-"""pytest fixtures shared across the test suite.
+"""pytest helpers shared across the test suite.
 
-The two key fixtures are ``sim`` (a default-configured simulator over a
-LoopbackTransport pair) and ``sim_factory`` (parameterised). Both will
-fill in once :mod:`ligpsport.simulator` and :mod:`ligpsport.transport`
-land. For now this file just keeps pytest happy and reserves the
-fixture names.
+``split_frames`` reproduces what the BLE stack does to a frame on the
+wire: chop it into notification-sized chunks. The reassembly tests feed
+those chunks into the transports' notify entry points one at a time, so
+the chunk boundaries land where a real device's would.
 """
 
 from __future__ import annotations
+
+
+def split_frames(data: bytes, chunk: int) -> list[bytes]:
+    """Split *data* into consecutive pieces of at most *chunk* bytes."""
+    return [data[i : i + chunk] for i in range(0, len(data), chunk)]

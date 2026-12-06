@@ -73,7 +73,7 @@ class BleakTransport(Transport):
         self._client: object | None = None  # bleak.BleakClient at runtime
         self._inbox: asyncio.Queue[bytes | None] = asyncio.Queue()
         # Reassembly of TX notification chunks, one buffer per channel.
-        self._reassembler = FrameReassembler()
+        self._reassembler = FrameReassembler("bleak")
         self._closed = False
 
     @property
@@ -117,6 +117,9 @@ class BleakTransport(Transport):
         if getattr(backend, "_mtu_size", None) in (None, 0):
             backend._mtu_size = self._FALLBACK_MTU
             _LOG.info("forcing _mtu_size=%d as fallback", self._FALLBACK_MTU)
+        # A fresh connection starts from empty buffers; a previous
+        # session's partial frame must not poison this one.
+        self._reassembler.reset()
         # Subscribe to TX on every channel. The BSC200 receives on the
         # Control RX (8e) but emits responses on the Data TX (9e), and
         # may use 6e/7e for parallel file/firmware streams. Subscribing
@@ -202,7 +205,7 @@ class BleakTransport(Transport):
         """Reassemble TX chunks from *channel* into whole logical frames."""
         # The notification arrives on the event loop, so put_nowait is
         # safe (and avoids creating a task per frame).
-        for frame in self._reassembler.feed(channel, bytes(data)):
+        for frame in self._reassembler.feed(channel, data):
             self._inbox.put_nowait(frame)
 
 

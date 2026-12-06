@@ -10,13 +10,10 @@ tests.
 from __future__ import annotations
 
 import pytest
+from conftest import split_frames
 
 from ligpsport.bluez import BluezTransport
 from ligpsport.framing import Frame, build_frame
-
-
-def _split(data: bytes, chunk: int) -> list[bytes]:
-    return [data[i : i + chunk] for i in range(0, len(data), chunk)]
 
 
 def test_reassembly_single_chunk() -> None:
@@ -30,7 +27,7 @@ def test_reassembly_single_chunk() -> None:
 def test_reassembly_multi_chunk() -> None:
     transport = BluezTransport(address="00:11:22:33:44:55")
     wire = build_frame(Frame(service=17, operation=2, payload=b"\x00" * 200))
-    for chunk in _split(wire, chunk=64):
+    for chunk in split_frames(wire, 64):
         transport._on_chunk("control", chunk)
     assert transport._inbox.qsize() == 1
 

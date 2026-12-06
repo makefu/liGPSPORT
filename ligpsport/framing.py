@@ -138,10 +138,10 @@ def _parse_pb_varint(buf: bytes, pos: int) -> tuple[int, int]:
 def parse_file_download_size(pb_bytes: bytes) -> int:
     """Hand-decode ``file_download.proto`` field 1 (``file_size``).
 
-    Used by the BLE reassembly path so the framing layer can determine
-    the actual payload length for a ``file_tag=0x55`` (transmit-complete)
-    download stream without depending on the generated protobuf
-    module — that keeps the dependency direction clean and lets the
+    Used by :class:`ligpsport.reassembly.FrameReassembler` so the framing layer can
+    determine the actual payload length for a ``file_tag=0x55``
+    (transmit-complete) download stream without depending on the generated
+    protobuf module — that keeps the dependency direction clean and lets the
     reassembler call this from any thread/context. Mirrors
     ``FileCommand.getFileInfoAndFilePair`` in the smali, which reads
     the same protobuf to learn the stream length.
@@ -428,7 +428,7 @@ def _parse_pb_frame(buf: bytes) -> Frame:
 def expected_total_size(header: bytes) -> int | None:
     """Total frame size in bytes from a 20-byte header buffer.
 
-    Used by the BLE reassembly loop in :mod:`ligpsport.ble` to know
+    Used by :class:`ligpsport.reassembly.FrameReassembler` to know
     when to stop accumulating chunks before validating with
     :func:`parse_frame`. Returns ``None`` for transmit-complete
     download heads (``file_tag = 0x55``) — the head alone doesn't

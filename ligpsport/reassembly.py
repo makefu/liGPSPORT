@@ -37,11 +37,34 @@ TX_UUIDS: Final[dict[Channel, str]] = {
 class FrameReassembler:
     """Turn notification chunks into whole frames, one buffer per channel."""
 
-    def __init__(self) -> None:
+    def __init__(self, name: str = "reassembly") -> None:
+        """Track buffers per channel, tagging diagnostics with *name*.
+
+        *name* identifies the owning transport (``"bleak"`` /
+        ``"BlueZ"``) in log lines, so a dropped frame can be traced to
+        the stack that received it.
+        """
+        self._name = name
         self._buf: dict[Channel, bytearray] = {}
         self._expected: dict[Channel, int] = {}
 
-    def feed(self, channel: Channel, data: bytes) -> list[bytes]:
+    def reset(self, channel: Channel | None = None) -> None:
+        """Discard buffered bytes.
+
+        Per-channel reassembly means a frame split across two TX
+        characteristics can never complete (PROTOCOL.md §2.3 says that
+        has not been observed). Call this when (re)connecting so a
+        stranded prefix from a previous session cannot poison the next
+        one.
+        """
+        if channel is None:
+            self._buf.clear()
+            self._expected.clear()
+        else:
+            self._buf.pop(channel, None)
+            self._expected.pop(channel, None)
+
+    def feed(self, channel: Channel, data: bytes | bytearray) -> list[bytes]:
         """Append *data* received on *channel*; return any frames it completed."""
         buf = self._buf.setdefault(channel, bytearray())
         buf.extend(data)
@@ -54,15 +77,27 @@ class FrameReassembler:
                 head = bytes(buf[: framing.HEADER_SIZE])
                 try:
                     expected = framing.expected_total_size(head)
-                    if expected is None:
-                        # Transmit-complete download stream (file_tag=0x55).
-                        # The head's payload_size is bogus; the real length
-                        # comes from the embedded file_download protobuf.
-                        expected = framing.transmit_complete_total_size(bytes(buf))
                 except framing.FrameError as exc:
-                    _LOG.warning("dropping malformed frame on %s: %s", channel, exc)
+                    _LOG.warning(
+                        "%s: dropping malformed header on %s: %s", self._name, channel, exc
+                    )
                     buf.clear()
                     return frames
+                if expected is None:
+                    # Transmit-complete download stream (file_tag=0x55).
+                    # The head's payload_size is bogus; the actual length
+                    # comes from the embedded file_download protobuf.
+                    try:
+                        expected = framing.transmit_complete_total_size(bytes(buf))
+                    except framing.FrameError as exc:
+                        _LOG.warning(
+                            "%s: malformed transmit-complete head on %s: %s",
+                            self._name,
+                            channel,
+                            exc,
+                        )
+                        buf.clear()
+                        return frames
                 if expected is None:
                     return frames  # need more bytes to learn the size
                 self._expected[channel] = expected

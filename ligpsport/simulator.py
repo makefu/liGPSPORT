@@ -46,6 +46,44 @@ from .transport import Channel, LoopbackTransport, Transport, TransportClosed
 _LOG = logging.getLogger(__name__)
 
 
+def build_activity_stream(content: bytes) -> bytes:
+    """Encode *content* as the BSC200's transmit-complete download stream.
+
+    Mirrors the firmware's observed wire format byte-for-byte (see
+    ``tmp/decode_full.py`` + PROTOCOL.md §6.4). The 20-byte head's
+    ``payload_size`` field is intentionally bogus on the BSC200 — the
+    embedded ``file_download.file_size`` is authoritative. We mirror the
+    quirk so tests exercising the client's transmit-complete decoder
+    also exercise the framing layer's
+    :func:`framing.transmit_complete_total_size` path.
+    """
+    from .proto import file_download_pb2
+
+    pb_msg = file_download_pb2.file_download()
+    pb_msg.file_size = len(content)
+    pb_bytes = pb_msg.SerializeToString()
+    # Bogus payload_size — see PROTOCOL.md §6.4. The real
+    # BSC200 writes 0x07a7 (1959). Match it so the framing
+    # layer's CRC-relaxation also gets exercised end-to-end.
+    bogus_size = 0x07A7
+    head = bytearray(framing.HEADER_SIZE)
+    head[framing.HDR_TYPE] = framing.TYPE_PB
+    head[framing.HDR_SERVICE] = common_pb2.enum_SERVICE_TYPE_INDEX_CYCLING_DATA & 0xFF
+    head[framing.HDR_SUB_SERVICE] = 0xFF
+    head[framing.HDR_FILE_TAG] = framing.FILE_TAG_TRANSMIT_COMPLETE
+    head[framing.HDR_OPERATION] = cycling_data_pb2.enum_CYCLING_DATA_OPERATE_TYPE_FILE_SEND & 0xFF
+    head[framing.HDR_SUB_OPERATION] = 0xFF
+    head[framing.HDR_RESERVED_6] = 0xFF
+    head[framing.HDR_PAYLOAD_SIZE] = (bogus_size >> 8) & 0xFF
+    head[framing.HDR_PAYLOAD_SIZE + 1] = bogus_size & 0xFF
+    head[framing.HDR_PAYLOAD_CRC] = 0
+    head[framing.HDR_END_MARKER] = 0x03  # last chunk
+    for off in range(11, 19):
+        head[off] = 0xFF
+    head[framing.HDR_HEADER_CRC] = framing.crc8(bytes(head[: framing.HDR_HEADER_CRC]))
+    return bytes(head) + len(pb_bytes).to_bytes(4, "big") + pb_bytes + content
+
+
 Handler = Callable[
     ["SimulatorState", framing.Frame, Message],
     Coroutine[None, None, Message | None],
@@ -693,53 +731,8 @@ class Simulator:
         await self._transport.send(framing.build_frame(out_frame))
 
     async def _send_activity_file(self, target: SimulatedActivityFile | None) -> None:
-        """Emit a transmit-complete CYCLING_DATA FILE_SEND stream for *target*.
-
-        Mirrors the BSC200 firmware's observed wire format byte-for-byte
-        (see ``tmp/decode_full.py`` + PROTOCOL.md §6.4). The 20-byte
-        head's ``payload_size`` field is intentionally bogus on the
-        BSC200 — the embedded ``file_download.file_size`` is
-        authoritative. We mirror the quirk so tests exercising the
-        client's transmit-complete decoder also exercise the
-        framing layer's :func:`framing.transmit_complete_total_size`
-        path. *target* may be ``None`` when the client asks for a
-        timestamp that doesn't exist on the device; in that case
-        the simulator emits a zero-length stream so the client sees
-        an explicit "no file" reply.
-        """
-        from .proto import file_download_pb2
-
-        if target is None:
-            file_bytes = b""
-            pb_msg = file_download_pb2.file_download()
-            pb_msg.file_size = 0
-        else:
-            file_bytes = target.content
-            pb_msg = file_download_pb2.file_download()
-            pb_msg.file_size = target.file_size
-        pb_bytes = pb_msg.SerializeToString()
-        # Bogus payload_size — see PROTOCOL.md §6.4. The real
-        # BSC200 writes 0x07a7 (1959). Match it so the framing
-        # layer's CRC-relaxation also gets exercised end-to-end.
-        bogus_size = 0x07A7
-        head = bytearray(framing.HEADER_SIZE)
-        head[framing.HDR_TYPE] = framing.TYPE_PB
-        head[framing.HDR_SERVICE] = common_pb2.enum_SERVICE_TYPE_INDEX_CYCLING_DATA & 0xFF
-        head[framing.HDR_SUB_SERVICE] = 0xFF
-        head[framing.HDR_FILE_TAG] = framing.FILE_TAG_TRANSMIT_COMPLETE
-        head[framing.HDR_OPERATION] = (
-            cycling_data_pb2.enum_CYCLING_DATA_OPERATE_TYPE_FILE_SEND & 0xFF
-        )
-        head[framing.HDR_SUB_OPERATION] = 0xFF
-        head[framing.HDR_RESERVED_6] = 0xFF
-        head[framing.HDR_PAYLOAD_SIZE] = (bogus_size >> 8) & 0xFF
-        head[framing.HDR_PAYLOAD_SIZE + 1] = bogus_size & 0xFF
-        head[framing.HDR_PAYLOAD_CRC] = 0
-        head[framing.HDR_END_MARKER] = 0x03  # last chunk
-        for off in range(11, 19):
-            head[off] = 0xFF
-        head[framing.HDR_HEADER_CRC] = framing.crc8(bytes(head[: framing.HDR_HEADER_CRC]))
-        wire = bytes(head) + len(pb_bytes).to_bytes(4, "big") + pb_bytes + file_bytes
+        """Emit a transmit-complete CYCLING_DATA FILE_SEND stream for *target*."""
+        wire = build_activity_stream(b"" if target is None else target.content)
         # The BSC200 streams the download on the third TX (…-7e), the
         # channel the request came in on (PROTOCOL.md §1).
         await self._transport.send(wire, channel="third")

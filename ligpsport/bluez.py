@@ -192,7 +192,7 @@ class BluezTransport(Transport):
         self._inbox: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._closed = False
         # Per-channel reassembly — see class docstring.
-        self._reassembler = FrameReassembler()
+        self._reassembler = FrameReassembler("BlueZ")
 
     @property
     def address(self) -> str:
@@ -278,7 +278,9 @@ class BluezTransport(Transport):
         # it. Data / Fourth channels are acquired lazily on first use
         # so we don't pay the round trip for users who never upload.
         await self._acquire_write_channel("control")
-
+        # A fresh connection starts from empty buffers; a previous
+        # session's partial frame must not poison this one.
+        self._reassembler.reset()
         # AcquireNotify on every TX characteristic that exists.
         for channel, tx_uuid in TX_UUIDS.items():
             tx_path = chars_by_uuid.get(tx_uuid)
